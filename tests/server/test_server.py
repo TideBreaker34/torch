@@ -57,6 +57,10 @@ def last_ids():
     return list(out[: STUB.torch_stub_last_ids(out, 300000)])
 
 
+def last_slot():
+    return STUB.torch_stub_last_slot()
+
+
 def last_params():
     p = E.Params()
     STUB.torch_stub_last_params(ctypes.byref(p))
@@ -86,14 +90,14 @@ def look(url, text="What is in the picture?"):
 class Running:
     def __init__(self, delay_ms=0, window=4, queue=4, api_key=None, context=4096, prefill=64, max_tokens=1000,
                  prefix_memory_bytes=0, vision=None, vision_max_tokens=0, slots=1, contexts=None,
-                 kv_tokens=0):
+                 kv_tokens=0, roles=None):
         os.environ["TORCH_STUB_DELAY_MS"], os.environ["TORCH_STUB_WINDOW"] = str(delay_ms), str(window)
         self.engine = E.Engine(LIBRARY, ANSWER, draft="draft", context=context, prefill_columns=prefill,
                                prefix_memory_bytes=prefix_memory_bytes, vision=vision,
                                vision_max_tokens=vision_max_tokens, slots=slots, contexts=contexts,
                                kv_tokens=kv_tokens)
         self.server = Server(("127.0.0.1", 0), CHAT, self.engine, "test-model", api_key, queue, max_tokens,
-                             slots=self.engine.slots)
+                             slots=self.engine.slots, roles=roles)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -583,6 +587,143 @@ class Limits(unittest.TestCase):
             self.assertEqual(s.chat({"reasoning_effort": "none"})[0], 200)
         finally:
             s.close()
+
+
+class Roles(unittest.TestCase):
+    def test_models_lists_roles_and_routes_by_model(self):
+        s = Running(contexts=[4096, 2048], roles=["primary", "coder"])
+        self.addCleanup(s.close)
+        status, text = s.request("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        self.assertEqual([(m["id"], m["context_length"]) for m in json.loads(text)["data"]],
+                         [("primary", 4096), ("coder", 2048)])
+        status, text = s.request("GET", "/slots")
+        self.assertEqual(status, 200)
+        self.assertEqual([(x["id"], x["role"], x["n_ctx"], x["is_processing"]) for x in json.loads(text)],
+                         [(0, "primary", 4096, False), (1, "coder", 2048, False)])
+        answer("ok")
+        status, r = s.chat({"model": "primary", "reasoning_effort": "none"})
+        self.assertEqual(status, 200, r)
+        self.assertEqual((r["model"], last_slot()), ("primary", 0))
+        status, r = s.chat({"model": "coder", "reasoning_effort": "none"})
+        self.assertEqual(status, 200, r)
+        self.assertEqual((r["model"], last_slot()), ("coder", 1))
+        status, text = s.chat({"model": "coder", "reasoning_effort": "none", "stream": True})
+        self.assertEqual(status, 200)
+        evs, _ = events(text)
+        self.assertTrue(all(e["model"] == "coder" for e in evs if isinstance(e, dict)),
+                        [e.get("model") for e in evs if isinstance(e, dict)])
+
+    def test_unknown_or_missing_model_is_400(self):
+        s = Running(contexts=[4096, 2048], roles=["primary", "coder"])
+        self.addCleanup(s.close)
+        before = STUB.torch_stub_requests()
+        for body in ({}, {"model": "unknown"}, {"model": 3}, {"model": "coder "}):
+            status, r = s.chat(body)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(r["error"]["param"], "model", body)
+            self.assertIn("primary", r["error"]["message"])
+            self.assertIn("coder", r["error"]["message"])
+        self.assertEqual(STUB.torch_stub_requests(), before)
+
+    def test_per_role_context_limits(self):
+        s = Running(contexts=[4096, 2048], roles=["primary", "coder"], max_tokens=None)
+        self.addCleanup(s.close)
+        answer("x")
+        status, r = s.chat({"model": "coder", "reasoning_effort": "none", "max_tokens": 3000})
+        self.assertEqual(status, 400, r)
+        self.assertEqual((r["error"]["param"], r["error"]["code"]), ("max_tokens", "context_length_exceeded"))
+        self.assertIn("coder's context", r["error"]["message"])
+        status, r = s.chat({"model": "primary", "reasoning_effort": "none", "max_tokens": 3000})
+        self.assertEqual(status, 200, r)
+        status, r = s.chat({"model": "coder", "reasoning_effort": "none"})
+        self.assertEqual(status, 200, r)
+        self.assertEqual(last_params().max_tokens, 2048 - r["usage"]["prompt_tokens"])
+
+    def test_pinned_engine_rejects_oversized_prompt(self):
+        answer("x")
+        engine = E.Engine(LIBRARY, ANSWER, context=4096, prefill_columns=64, contexts=[4096, 1024])
+        self.addCleanup(engine.close)
+        params = {"max_tokens": 1, "speculative": False, "sample": False, "stop_ids": []}
+
+        def run(ids):
+            return engine.generate(ids, len(ids), params, lambda *_: False, lambda *_: False)[0]
+
+        engine.pin_slot(1)
+        self.assertEqual(run([1] * 1024), E.INVALID)
+        self.assertIn("pinned slot 1", engine.error())
+        self.assertEqual(run([1] * 3), E.OK)
+        self.assertEqual(last_slot(), 1)
+        engine.pin_slot(0)
+        self.assertEqual(run([1] * 1024), E.OK)
+        self.assertEqual(last_slot(), 0)
+        with self.assertRaises(E.EngineError):
+            engine.pin_slot(2)
+        engine.unpin_slot()
+
+    def test_primary_answers_while_coder_busy(self):
+        s = Running(delay_ms=80, window=4, contexts=[4096, 2048], roles=["primary", "coder"], max_tokens=None)
+        self.addCleanup(s.close)
+        answer(*["word "] * 30)
+        coder_done, coder_result = threading.Event(), []
+
+        def coder():
+            coder_result.append(s.chat({"model": "coder", "reasoning_effort": "none", "max_tokens": 24}))
+            coder_done.set()
+
+        t = threading.Thread(target=coder)
+        t.start()
+        self.addCleanup(t.join, 5)
+        for _ in range(500):
+            slots = json.loads(s.request("GET", "/slots")[1])
+            if slots[1]["is_processing"]:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("coder request did not start")
+        started = time.monotonic()
+        status, r = s.chat({"model": "primary", "reasoning_effort": "none", "max_tokens": 1})
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 200, r)
+        self.assertEqual(r["model"], "primary")
+        self.assertFalse(coder_done.is_set(), "primary waited for the coder request")
+        self.assertLess(elapsed, 2.0)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(coder_result[0][0], 200, coder_result[0][1])
+
+    def test_second_coder_request_waits_without_using_primary_slot(self):
+        s = Running(delay_ms=70, window=4, contexts=[4096, 2048], roles=["primary", "coder"], max_tokens=None)
+        self.addCleanup(s.close)
+        answer(*["word "] * 30)
+        done = [threading.Event(), threading.Event()]
+        results = [None, None]
+
+        def coder(i, max_tokens):
+            results[i] = s.chat({"model": "coder", "reasoning_effort": "none", "max_tokens": max_tokens})
+            done[i].set()
+
+        first = threading.Thread(target=coder, args=(0, 24))
+        first.start()
+        self.addCleanup(first.join, 5)
+        for _ in range(500):
+            slots = json.loads(s.request("GET", "/slots")[1])
+            if slots[1]["is_processing"]:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("first coder request did not start")
+        second = threading.Thread(target=coder, args=(1, 1))
+        second.start()
+        self.addCleanup(second.join, 5)
+        time.sleep(0.15)
+        self.assertFalse(done[1].is_set(), "second coder request did not wait for the first")
+        slots = json.loads(s.request("GET", "/slots")[1])
+        self.assertFalse(slots[0]["is_processing"], "second coder request used the primary slot")
+        first.join(5)
+        second.join(5)
+        self.assertTrue(done[0].is_set() and done[1].is_set())
+        self.assertEqual([r[0] for r in results], [200, 200], results)
 
 
 class Disconnects(unittest.TestCase):

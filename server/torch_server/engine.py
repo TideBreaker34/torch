@@ -8,7 +8,7 @@ import ctypes
 from ctypes import CFUNCTYPE, POINTER, Structure, c_char_p, c_double, c_float, c_int, c_int32, c_int64, c_uint32, c_uint64
 from ctypes import c_void_p
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 OK, ERROR, INVALID, CANCELLED, BUSY = range(5)
 FINISH_LENGTH, FINISH_STOP, FINISH_CANCELLED = range(3)
 
@@ -20,7 +20,7 @@ class Options(Structure):
                 ("fast_prefill", c_int32), ("prefix_memory_bytes", c_uint64), ("prefix_disk_dir", c_char_p),
                 ("prefix_disk_bytes", c_uint64), ("vision", c_char_p), ("vision_max_tokens", c_int32),
                 ("slots", c_int64), ("slot_contexts", POINTER(c_int32)),
-                ("kv_tokens", c_int64)]
+                ("kv_tokens", c_int64), ("lora", c_char_p)]
 
 
 class Image(Structure):
@@ -63,7 +63,7 @@ class Engine:
     def __init__(self, library, model, draft=None, draft_vocab=None, draft_head_rows=0, placement=None,
                  context=16384, prefill_columns=4096, lend_kv=False, swaps_per_window=0, fast_prefill=False,
                  prefix_memory_bytes=0, prefix_disk_dir=None, prefix_disk_bytes=0, vision=None, vision_max_tokens=0,
-                 slots=1, contexts=None, kv_tokens=0):
+                 slots=1, contexts=None, kv_tokens=0, lora=None):
         lib = ctypes.CDLL(str(library))
         lib.torch_engine_abi_version.restype = c_uint32
         if lib.torch_engine_abi_version() != ABI_VERSION:
@@ -74,6 +74,11 @@ class Engine:
                                               ON_TOKENS, ON_PROGRESS, c_void_p, POINTER(Stats)]
         lib.torch_engine_cancel.argtypes = [c_void_p]
         lib.torch_engine_cancel.restype = None
+        self._pin_slot = None
+        if hasattr(lib, "torch_engine_pin_slot"):
+            lib.torch_engine_pin_slot.argtypes = [c_void_p, c_int32]
+            lib.torch_engine_pin_slot.restype = c_int
+            self._pin_slot = lib.torch_engine_pin_slot
         lib.torch_engine_reset.argtypes = [c_void_p]
         lib.torch_engine_forget.argtypes = [c_void_p]
         lib.torch_engine_error.argtypes = [c_void_p]
@@ -83,15 +88,21 @@ class Engine:
         self._lib = lib
         self.has_draft = draft is not None
         # with contexts (one per slot), `context` is the largest: the most a request may hold
-        self.context, self.slots = (max(contexts), len(contexts)) if contexts else (context, slots)
-        self._contexts = (c_int32 * len(contexts))(*contexts) if contexts else None
+        if contexts:
+            self.contexts = [int(c) for c in contexts]
+            self.context, self.slots = max(self.contexts), len(self.contexts)
+            self._contexts = (c_int32 * len(self.contexts))(*self.contexts)
+        else:
+            self.contexts = [int(context)] * int(slots)
+            self.context, self.slots = int(context), int(slots)
+            self._contexts = None
         # the largest image in tokens, 0 without a vision encoder (the engine's default is 1,024)
         self.vision_tokens = (vision_max_tokens or 1024) if vision is not None else 0
-        self._keep = [_bytes(path) for path in (model, draft, draft_vocab, placement, prefix_disk_dir, vision)]
+        self._keep = [_bytes(path) for path in (model, draft, draft_vocab, placement, prefix_disk_dir, vision, lora)]
         o = Options(ctypes.sizeof(Options), self._keep[0], self._keep[1], self._keep[2], draft_head_rows, self._keep[3],
                     self.context, prefill_columns, int(lend_kv), swaps_per_window, int(fast_prefill), prefix_memory_bytes, self._keep[4],
                     prefix_disk_bytes, self._keep[5], self.vision_tokens, self.slots,
-                    ctypes.cast(self._contexts, POINTER(c_int32)) if contexts else None, kv_tokens)
+                    ctypes.cast(self._contexts, POINTER(c_int32)) if contexts else None, kv_tokens, self._keep[6])
         handle, error = c_void_p(), ctypes.create_string_buffer(1024)
         status = lib.torch_engine_open(ctypes.byref(o), ctypes.byref(handle), error, len(error))
         if status != OK or not handle.value:
@@ -138,6 +149,18 @@ class Engine:
         status = self._lib.torch_engine_generate(self._handle, array, len(ids), stable, ctypes.byref(p),
                                                  ON_TOKENS(tokens), ON_PROGRESS(progress), None, ctypes.byref(s))
         return status, s, (raised[0] if raised else None)
+
+    def pin_slot(self, slot):
+        """Pins the calling thread to one slot for generate(), or unpins it with -1."""
+        if self._pin_slot is None:
+            raise EngineError("This engine library has no torch_engine_pin_slot; install the server and the library "
+                              "from the same release.")
+        status = self._pin_slot(self._handle, slot)
+        if status != OK:
+            raise EngineError(self.error() or f"torch_engine_pin_slot({slot}) returned status {status}.")
+
+    def unpin_slot(self):
+        self.pin_slot(-1)
 
     def forget(self):
         return self._lib.torch_engine_forget(self._handle)

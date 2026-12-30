@@ -74,6 +74,9 @@ constexpr const char* kUsage =
     "  --prefix-memory MiB   reserve device memory for checkpoints (default 0 for torch run)\n"
     "  --prefix-disk DIR     enable temporary disk checkpoints in a private directory\n"
     "  --prefix-disk-gib N   checkpoint disk limit in GiB (default 8 with --prefix-disk)\n"
+    "  --lora FILE     an optional LoRA adapter GGUF of the qwen4exp attention low-rank deltas (the Harness Hub\n"
+    "                  Qwen4-35B-A3B OpenCode adapter); unset: no adapter, and the engine runs exactly as before.\n"
+    "                  A non-empty path is loaded and validated at start; an incompatible file is refused there\n"
     "  --prefill N     feed the prompt in prefill chunks of up to N tokens (1-4096), each kept whole; every\n"
     "                  position's state must equal --window 8's bit for bit; a chunk prints (and writes to --logits\n"
     "                  and --json) its last position only. Default with --quiet: 4096 unless --window or --accept is\n"
@@ -323,6 +326,7 @@ int run(int argc, char** argv) {
     // --window or --accept given; --draft-variants given
     bool windows_chosen = false, variants_given = false;
     std::filesystem::path draft_path, report_path;
+    std::filesystem::path lora_path;  // --lora: an optional adapter GGUF (empty: no adapter, the engine unchanged)
     std::vector<model::DraftVariant> variants{{}};
     std::vector<int32_t> vocab;
     std::filesystem::path vision_path;
@@ -399,6 +403,8 @@ int run(int argc, char** argv) {
                 prefix.directory = value();
             } else if (arg == "--prefix-disk-gib") {
                 prefix.disk_bytes = static_cast<uint64_t>(parse_count(value(), "--prefix-disk-gib", 1)) * kGiB;
+            } else if (arg == "--lora") {
+                lora_path = value();
             } else if (arg == "--prefill") {
                 options.prefill_columns = std::atoi(value());
                 if (options.prefill_columns < 1 || options.prefill_columns > model::kMaxPrefillColumns)
@@ -501,6 +507,7 @@ int run(int argc, char** argv) {
         if (!checkpoint_at.empty() && !prefix.enabled())
             throw Error("Enable a prefix cache to save checkpoint positions.");
         options.model = *shard1;
+        options.lora = lora_path;  // --lora: empty unless given; the engine is unchanged without it
         if (quiet && (logits_file || json_file))
             throw Error("--quiet copies no logits, so it cannot be combined with --logits or --json.");
         options.logits = !quiet;

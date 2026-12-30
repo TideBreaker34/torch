@@ -8,6 +8,12 @@ add_executable(gguf_test unit/gguf_test.cpp)
 target_link_libraries(gguf_test PRIVATE torch_core)
 add_test(NAME gguf COMMAND gguf_test ${fixtures}/tiny.gguf)
 
+# The LoRA loader/validator and CPU reference (synthetic adapters; the real-adapter check is run by hand with the
+# adapter's path: lora_test <adapter.gguf>).
+add_executable(lora_test unit/lora_test.cpp)
+target_link_libraries(lora_test PRIVATE torch_core)
+add_test(NAME lora COMMAND lora_test)
+
 foreach(name budget ple_rows window_policy swaps tokenizer_export prefix_index config sha256)
   add_executable(${name}_test unit/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE torch_core)
@@ -45,7 +51,7 @@ add_test(NAME inspect_header_only
          COMMAND sh -c "head -c 600 \"$0\" > \"$1\" && \"$2\" inspect --header-only \"$1\" && ! \"$2\" inspect \"$1\""
                  ${fixtures}/tiny.gguf ${cut} $<TARGET_FILE:torch>)
 
-set_tests_properties(config prefix_index sha256 dequant gguf budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
+set_tests_properties(config prefix_index sha256 dequant gguf lora budget placement ple_rows ple_stream window_policy swaps tokenizer_export direct_io hedged_reads inspect_json inspect_header_only PROPERTIES LABELS unit)
 
 if(TORCH_FUZZ)
   add_executable(gguf_fuzz fuzz/gguf_fuzz.cpp)
@@ -62,7 +68,7 @@ target_compile_options(torch_engine_stub PRIVATE -Wall -Wextra $<$<BOOL:${TORCH_
 
 # GPU kernels against their CPU references (synthetic data; the Orin only).
 if(TORCH_CUDA)
-  foreach(name gemv gemm norm hc expand deltanet attention moe ple argmax bounded_argmax gate sample indexer vision)
+  foreach(name gemv gemm norm hc expand deltanet attention moe ple argmax bounded_argmax gate sample indexer vision lora_delta)
     add_executable(${name}_test parity/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE torch_engine)
     add_test(NAME ${name} COMMAND ${name}_test)

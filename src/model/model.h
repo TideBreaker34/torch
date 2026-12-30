@@ -83,6 +83,10 @@ struct Options {
     // Prompts may hold images (set_images, prefill's rows): the rotary kernels then read each token's M-RoPE
     // position from device memory (kernels/attention/mrope.h). Off, they compute the position as before.
     bool images = false;
+    // An optional LoRA adapter: a GGUF of the qwen4exp attention low-rank deltas (e.g. the Harness Hub
+    // Qwen4-35B-A3B OpenCode adapter). Empty (the default): the engine runs exactly as before and the adapter path
+    // is never entered. A non-empty path is loaded and validated at start; an incompatible file is refused there.
+    std::filesystem::path lora;
     // Sequences the model holds at once, 1 to kMaxColumns, each with a KV cache of `context` tokens: the first
     // Model is slot 0, Model(first, slot) the others (docs/architecture.md, batching).
     int slots = 1;

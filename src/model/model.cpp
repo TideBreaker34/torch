@@ -30,6 +30,7 @@
 #include "kernels/deltanet/deltanet.h"
 #include "kernels/gemm/gemm.h"
 #include "kernels/gemv/gemv.h"
+#include "kernels/gemv/lora_delta.h"
 #include "kernels/hc/hc.h"
 #include "kernels/indexer/indexer.h"
 #include "kernels/moe/moe.h"
@@ -38,6 +39,7 @@
 #include "kernels/sampling/argmax.h"
 #include "kernels/sampling/bounded_argmax.h"
 #include "kernels/sampling/sample.h"
+#include "model/lora.h"
 #include "model/weights.h"
 #include "runtime/direct_io.h"
 #include "runtime/expert_store.h"
@@ -469,6 +471,22 @@ struct Model::Impl {
     Budget budget;
     RouteCounts ranking;  // the order experts are made resident in, without --resident
     std::unique_ptr<Weights> weights;
+    // Options::lora: the validated adapter (host side) and its device-readable factors. Null when no
+    // adapter is set, and then every LoRA call below is a no-op and the engine is unchanged.
+    std::unique_ptr<model::LoraAdapter> lora;
+    uint8_t* lora_factors = nullptr;   // one cudaMalloc device buffer holding every factor (F16 bits)
+    std::vector<int> lora_at;          // [trunk layer] -> index into lora_layers, or -1
+    // One targeted layer's four projections, as device-readable factor pointers and the dims the kernel needs.
+    struct LoraLayerGpu {
+        int layer = 0;
+        const uint8_t* a[4] = {nullptr, nullptr, nullptr, nullptr};  // q,k,v,o lora_a (F16, device-resident)
+        const uint8_t* b[4] = {nullptr, nullptr, nullptr, nullptr};  // q,k,v,o lora_b
+        int in[4] = {0, 0, 0, 0};
+        int out[4] = {0, 0, 0, 0};
+        int rank = 0;
+    };
+    std::vector<LoraLayerGpu> lora_layers;  // ascending trunk layer; stable after load (never resized later)
+    float lora_scaling = 0.0f;              // alpha / rank
     std::unique_ptr<runtime::ExpertStore> store;
     std::unique_ptr<runtime::PleRows> ple;
     cudaStream_t stream = nullptr;
@@ -928,6 +946,63 @@ struct Model::Impl {
         }
 
         weights = std::make_unique<Weights>(cfg, file, direct, pool);
+        if (!o.lora.empty()) {
+            // Open and validate the adapter against this model's configuration. An incompatible file throws
+            // torch::Error here, at start, before any token is generated (fail closed).
+            gguf::File adapter_file = gguf::File::open(o.lora);
+            lora = std::make_unique<model::LoraAdapter>(
+                model::load_lora_adapter(adapter_file, cfg, o.lora.string()));
+            // Copy every factor into one device buffer the GPU reads directly, and record per-projection
+            // pointers. candidate-v2: the factors used to live in a mapped pinned host buffer that the GPU
+            // re-read on every one of the 40 delta launches per token (~13 MB/token of host access). A
+            // one-time cudaMalloc + cudaMemcpy here makes them device-resident: the standard, well-cached
+            // path, and the per-launch host access is gone. The allocation is real GPU memory, so it is
+            // already reflected in mem_available() when the expert budget is planned below; it is far too
+            // small to reserve separately. The host-side LoraAdapter vectors remain the CPU reference's
+            // source and the staging source for this copy; the GPU reads only the device copy.
+            size_t total = 0;
+            for (const model::LoraLayer& layer : lora->layers)
+                for (const model::LoraProjection* p : {&layer.q, &layer.k, &layer.v, &layer.o})
+                    total += (p->a.size() + p->b.size()) * sizeof(uint16_t);
+            std::vector<uint8_t> staging(total);
+            lora_layers.clear();
+            lora_layers.reserve(lora->layers.size());
+            uint8_t* at = staging.data();
+            for (const model::LoraLayer& layer : lora->layers) {
+                LoraLayerGpu g;
+                g.layer = layer.layer;
+                g.rank = lora->rank;
+                const model::LoraProjection* projs[4] = {&layer.q, &layer.k, &layer.v, &layer.o};
+                for (int pi = 0; pi < 4; ++pi) {
+                    const model::LoraProjection& p = *projs[pi];
+                    std::memcpy(at, p.a.data(), p.a.size() * sizeof(uint16_t));
+                    g.a[pi] = at;
+                    at += p.a.size() * sizeof(uint16_t);
+                    std::memcpy(at, p.b.data(), p.b.size() * sizeof(uint16_t));
+                    g.b[pi] = at;
+                    at += p.b.size() * sizeof(uint16_t);
+                    g.in[pi] = p.in;
+                    g.out[pi] = p.out;
+                }
+                lora_layers.push_back(g);
+            }
+            TORCH_CUDA_CHECK(cudaMalloc(&lora_factors, total));
+            TORCH_CUDA_CHECK(cudaMemcpy(lora_factors, staging.data(), total, cudaMemcpyHostToDevice));
+            // Rebase the per-projection pointers from the host staging buffer onto the device buffer.
+            // cudaMalloc returns 256-byte-aligned memory and every factor count here is a multiple of 8
+            // values, so each row stays 16-byte aligned and the kernel takes its vector path.
+            const auto shift = reinterpret_cast<uint8_t*>(lora_factors) - staging.data();
+            for (LoraLayerGpu& g : lora_layers)
+                for (int pi = 0; pi < 4; ++pi) {
+                    g.a[pi] += shift;
+                    g.b[pi] += shift;
+                }
+            lora_scaling = lora->scaling;
+            // Per-trunk-layer lookup: lora_at[il] is the index into lora_layers of the layer blk.<il>, or -1.
+            lora_at.assign(static_cast<size_t>(cfg.n_layer), -1);
+            for (size_t i = 0; i < lora_layers.size(); ++i)
+                lora_at[static_cast<size_t>(lora_layers[i].layer)] = static_cast<int>(i);
+        }
         store = std::make_unique<runtime::ExpertStore>(cfg, weights->layers, direct, placement.resident);
         ple = std::make_unique<runtime::PleRows>(cfg, file, direct,
                                                  std::max(kMaxColumns, std::min(chunk_cap, kPleBatch)));
@@ -1217,6 +1292,8 @@ struct Model::Impl {
             cudaGraphExecDestroy(g);
         if (output_index)
             cudaFree(output_index);
+        if (lora_factors)
+            cudaFree(lora_factors);
         if (device)
             cudaFree(device);
         if (states)
@@ -1639,6 +1716,43 @@ struct Model::Impl {
         });
     }
 
+    // Adds the adapter's low-rank delta to one projection's base output, in place, when blk.<il> is targeted.
+    // `which` is 0=q, 1=k, 2=v, 3=o. `x` is the projection's input (the buffer the base product reads), `y`
+    // its output (the base output the delta is added to). A no-op when no adapter is loaded or the layer is
+    // not targeted, so the disabled path is untouched.
+    void lora_apply(int il, int which, const float* x, float* y, int columns) {
+        if (!lora)
+            return;
+        const int idx = lora_at[static_cast<size_t>(il)];
+        if (idx < 0)
+            return;
+        const LoraLayerGpu& g = lora_layers[static_cast<size_t>(idx)];
+        kernels::lora_delta_add(g.a[which], g.b[which], g.in[which], g.out[which], g.rank, lora_scaling, x, y,
+                                columns, stream);
+    }
+
+    // candidate-v4: the fused q/k/v delta of one targeted layer in a single launch (40 -> 20 delta
+    // launches per token). q/k/v share the input c.mixed and, structurally, one `in`; the fused kernel
+    // reads x once per chunk task instead of three times. Falls back to three separate launches for a
+    // degenerate adapter layout (missing factor or differing in), so the result never depends on the
+    // fusion. A no-op when no adapter is loaded or the layer is not targeted.
+    void lora_apply_qkv(int il, const float* x, float* yq, float* yk, float* yv, int columns) {
+        if (!lora)
+            return;
+        const int idx = lora_at[static_cast<size_t>(il)];
+        if (idx < 0)
+            return;
+        const LoraLayerGpu& g = lora_layers[static_cast<size_t>(idx)];
+        if (g.a[0] && g.b[0] && g.a[1] && g.b[1] && g.a[2] && g.b[2] && g.in[0] == g.in[1] && g.in[1] == g.in[2]) {
+            kernels::lora_delta_add_qkv(g.a[0], g.b[0], g.out[0], g.a[1], g.b[1], g.out[1], g.a[2], g.b[2], g.out[2],
+                                        g.in[0], g.rank, lora_scaling, x, yq, yk, yv, columns, stream);
+            return;
+        }
+        lora_apply(il, 0, x, yq, columns);
+        lora_apply(il, 1, x, yk, columns);
+        lora_apply(il, 2, x, yv, columns);
+    }
+
     // A gated attention block over the window's columns: every column's K/V rows go into the cache first, then
     // column t attends to rows 0 .. pos + t (kernels/attention/attention.h).
     void attention(const Layer& L, int il, int columns) {
@@ -1646,6 +1760,7 @@ struct Model::Impl {
         const size_t l = static_cast<size_t>(il);
         const Buffers& c = *ops;
         products(c.mixed, {{&L.wq, c.q}, {&L.wk, c.k}, {&L.wv, c.v}}, true, columns);  // q: per head [q | gate]
+        lora_apply_qkv(il, c.mixed, c.q, c.k, c.v, columns);  // LoRA: fused q/k/v delta (one launch; no-op without adapter)
         const bool sparse = sparse_attention(cfg, context);
         if (sparse)
             products(c.mixed, {{&L.idx_q, c.idx_q_raw}, {&L.idx_k, c.idx_k_raw}}, true, columns);
@@ -1720,6 +1835,7 @@ struct Model::Impl {
         });
         mark(dAttention);
         matvec(L.wo, c.attn, c.out, false, columns);
+        lora_apply(il, 3, c.attn, c.out, columns);  // LoRA: output delta
         mark(dDense);
         each_column(columns, [&] {
             dump("attn", layer_, b.attn, H * D);

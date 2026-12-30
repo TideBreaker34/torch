@@ -39,6 +39,7 @@ struct torch_engine {
     std::vector<uint64_t> used;     // when each slot last took a request
     uint64_t clock = 0;
     std::atomic<uint64_t> cancels{0};  // torch_engine_cancel()s: a request reads it after each window and chunk
+    std::map<std::thread::id, int> pins;            // each pinned thread's slot
     std::map<std::thread::id, std::string> errors;  // the last failure of each thread's calls
     std::map<std::thread::id, torch_engine_stats> last;
 };
@@ -54,12 +55,14 @@ void fail(torch_engine* e, std::string message) {
 // The free slot whose sequence the prompt resumes furthest (the end of its last prefill, when the prompt starts with
 // its tokens up to there: Generator::generate), else the one least recently used; -1 when no free slot holds the
 // prompt. With slots of different contexts, those that also hold `tokens` more come first, and at equal reach the
-// smaller. Holds e->mutex.
-int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t tokens) {
+// smaller. With `pinned` >= 0, considers only that slot. Holds e->mutex.
+int pick_slot(const torch_engine& e, std::span<const int32_t> prompt, int64_t tokens, int pinned) {
     int best = -1;
     size_t reach = 0;
     bool room = false;
     for (size_t i = 0; i < e.busy.size(); ++i) {
+        if (pinned >= 0 && static_cast<int>(i) != pinned)
+            continue;
         const int64_t context = e.models[i]->context(), n = static_cast<int64_t>(prompt.size());
         if (e.busy[i] || n >= context)
             continue;
@@ -98,6 +101,7 @@ bool take_rows(torch_engine& e, size_t slot, int n) {
 
 // Each ABI's struct size differs from the next one's, padding included: the size tells them apart.
 static_assert(sizeof(torch_engine_options) != offsetof(torch_engine_options, kv_tokens));
+static_assert(sizeof(torch_engine_options) != offsetof(torch_engine_options, lora));
 
 constexpr int kSpecDrafts = 5;
 constexpr int kVisionTokens = 1024;  // torch_engine_options::vision_max_tokens 0
@@ -140,8 +144,9 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     const bool abi4 = o && o->struct_size == offsetof(torch_engine_options, slots);
     const bool abi5 = o && o->struct_size == offsetof(torch_engine_options, slot_contexts);
     const bool abi6 = o && o->struct_size == offsetof(torch_engine_options, kv_tokens);
-    if (!o || !engine ||
-        (o->struct_size != sizeof(torch_engine_options) && !abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6) ||
+    const bool abi7 = o && o->struct_size == offsetof(torch_engine_options, lora);  // ends before lora: no adapter
+    const bool full = o && o->struct_size == sizeof(torch_engine_options);          // ABI 8: the lora field is present
+    if (!o || !engine || (!full && !abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6 && !abi7) ||
         !o->model) {
         copy_error("Pass torch_engine_options with struct_size = sizeof(torch_engine_options) and a model path.", error,
                    error_size);
@@ -168,6 +173,8 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
         }
         if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && !abi6)
             opt.kv_tokens = static_cast<int>(std::clamp<int64_t>(o->kv_tokens, 0, INT32_MAX));
+        if (full && o->lora)  // ABI 8 only: an optional adapter; NULL or an older size leaves the engine unchanged
+            opt.lora = o->lora;
         opt.prefill_columns = o->prefill_columns;
         if (opt.prefill_columns < 1)
             throw Error("The C API prefills prompts: give prefill_columns of 1 to 4,096.");
@@ -285,6 +292,17 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     {
         std::unique_lock lock(e->mutex);
         const auto prompt = std::span(ids, static_cast<size_t>(n_ids));
+        const auto pin = e->pins.find(std::this_thread::get_id());
+        const int pinned = pin == e->pins.end() ? -1 : pin->second;
+        if (pinned >= 0) {
+            const int32_t context = e->models[static_cast<size_t>(pinned)]->context();
+            if (n_ids >= context) {
+                lock.unlock();
+                fail(e, "The prompt of " + std::to_string(n_ids) + " tokens leaves no room in pinned slot " +
+                            std::to_string(pinned) + "'s context of " + std::to_string(context) + " tokens.");
+                return TORCH_ENGINE_INVALID;
+            }
+        }
         if (std::none_of(e->models.begin(), e->models.end(), [&](const auto& m) { return n_ids < m->context(); })) {
             lock.unlock();
             fail(e, "The prompt of " + std::to_string(n_ids) + " tokens leaves no room in any slot's context.");
@@ -296,9 +314,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             return TORCH_ENGINE_INVALID;
         }
         // a free slot that holds the prompt and, paged, its pages (idle slots give theirs up); else wait for a busy one
-        while ((slot = pick_slot(*e, prompt, p->max_tokens)) < 0 ||
+        while ((slot = pick_slot(*e, prompt, p->max_tokens, pinned)) < 0 ||
                !take_rows(*e, static_cast<size_t>(slot), static_cast<int>(n_ids))) {
-            if (std::all_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
+            if (pinned < 0 && std::all_of(e->busy.begin(), e->busy.end(), [](char b) { return b != 0; }))
                 return TORCH_ENGINE_BUSY;
             e->freed.wait(lock);
         }
@@ -406,6 +424,26 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         fail(e, x.what());
         return TORCH_ENGINE_ERROR;
     }
+}
+
+torch_engine_status torch_engine_pin_slot(torch_engine* e, int32_t slot) {
+    if (!e)
+        return TORCH_ENGINE_INVALID;
+    const std::lock_guard lock(e->mutex);
+    const auto id = std::this_thread::get_id();
+    if (slot == -1) {
+        e->pins.erase(id);
+        e->errors[id].clear();
+        return TORCH_ENGINE_OK;
+    }
+    if (slot < 0 || static_cast<size_t>(slot) >= e->models.size()) {
+        e->errors[id] = "Pin slot " + std::to_string(slot) + " is outside this engine's " +
+                        std::to_string(e->models.size()) + " slots.";
+        return TORCH_ENGINE_INVALID;
+    }
+    e->pins[id] = slot;
+    e->errors[id].clear();
+    return TORCH_ENGINE_OK;
 }
 
 void torch_engine_cancel(torch_engine* e) {

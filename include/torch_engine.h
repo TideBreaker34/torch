@@ -7,11 +7,12 @@
  * from an earlier request. Without extra storage it can rewind its slot's previous stable prompt.
  * stats.cached_tokens counts the tokens it restored. Sampling with a seed gives the same tokens with or without
  * speculation. Calls return a status. torch_engine_error() describes the calling thread's last failure. Each struct
- * starts with its size. The library accepts the sizes from ABI 1 to 7.
+ * starts with its size. The library accepts the sizes from ABI 1 to 8.
  *
  * Thread safety: torch_engine_generate() may be called from up to `slots` threads at once, and torch_engine_cancel(),
- * torch_engine_error() and torch_engine_last_stats() from any thread; torch_engine_reset() and torch_engine_forget()
- * return BUSY while a request runs. Callbacks run on the thread that called torch_engine_generate(). */
+ * torch_engine_error(), torch_engine_last_stats() and torch_engine_pin_slot() from any thread; torch_engine_reset() and
+ * torch_engine_forget() return BUSY while a request runs. Callbacks run on the thread that called
+ * torch_engine_generate(). */
 #ifndef TORCH_ENGINE_H
 #define TORCH_ENGINE_H
 
@@ -28,7 +29,7 @@ extern "C" {
 #define TORCH_ENGINE_API
 #endif
 
-#define TORCH_ENGINE_ABI_VERSION 7
+#define TORCH_ENGINE_ABI_VERSION 8
 #define TORCH_ENGINE_SPECULATIVE_BUFFERED 2
 
 typedef enum torch_engine_status {
@@ -80,6 +81,11 @@ typedef struct torch_engine_options {
                         * as requests grow. A slot that runs no request keeps its pages until another slot needs them;
                         * its saved prefixes are parked first. A request whose window finds no free page ends there,
                         * as at max_tokens. */
+    const char* lora; /* ABI 8: an optional LoRA adapter GGUF of the qwen4exp attention low-rank deltas (the Harness
+                       * Hub Qwen4-35B-A3B OpenCode adapter), or NULL: no adapter, and the engine runs exactly as
+                       * before. A non-empty path is loaded and validated at open; an incompatible file is refused
+                       * there. A caller built for ABI 7 passes struct_size = offsetof(torch_engine_options, lora)
+                       * and gets the adapter-free path. */
 } torch_engine_options;
 /* ABI 4: an image of a prompt. Its (width / 32) x (height / 32) tokens are ids[start ..], each the model's image
  * token (<|image_pad|>, 248056), row by row of the 32-pixel grid; the engine gives them the encoder's rows and the
@@ -152,12 +158,19 @@ TORCH_ENGINE_API torch_engine_status torch_engine_open(const torch_engine_option
  * first, then those that hold the prompt (max_tokens is then cut to the slot's room), the smaller first at equal
  * reach; when only a busy slot holds the prompt, the call waits for it; INVALID when no slot does. With paged KV
  * (kv_tokens), the prompt's pages are taken first, from idle slots when too few are free; the call waits while busy
- * slots hold them, and INVALID when the pool is smaller than the prompt. */
+ * slots hold them, and INVALID when the pool is smaller than the prompt. A thread pinned with torch_engine_pin_slot()
+ * uses only its pinned slot: the call waits while that slot is busy and returns INVALID when the prompt does not fit
+ * that slot's context. */
 TORCH_ENGINE_API torch_engine_status torch_engine_generate(torch_engine* engine, const int32_t* ids, int32_t n_ids,
                                                            int32_t stable, const torch_engine_params* params,
                                                            torch_engine_on_tokens on_tokens,
                                                            torch_engine_on_progress on_progress, void* user,
                                                            torch_engine_stats* stats);
+
+/* Pins the calling thread to one slot (0 to slots - 1) for its torch_engine_generate() calls, or unpins it with -1.
+ * The pin belongs to this handle and thread; it does not affect other threads or other handles. Returns INVALID for a
+ * slot outside that range. */
+TORCH_ENGINE_API torch_engine_status torch_engine_pin_slot(torch_engine* engine, int32_t slot);
 
 /* From any thread: the running requests stop before their next window or chunk and return
  * TORCH_ENGINE_CANCELLED. Without a running request it does nothing. */

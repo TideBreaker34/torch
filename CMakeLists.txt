@@ -62,6 +62,7 @@ add_library(torch_core STATIC
   src/gguf/tokenizer_export.cpp
   src/model/config.cpp
   src/model/window_policy.cpp
+  src/model/lora.cpp
   src/runtime/direct_io.cpp
   src/runtime/hedged_reads.cpp
   src/runtime/ple_rows.cpp)
@@ -84,6 +85,7 @@ if(TORCH_CUDA)
   # The GPU engine: kernels (src/kernels/<operation>/), weights, the forward pass and the expert store.
   add_library(torch_engine STATIC
     src/kernels/gemv/gemv.cu
+    src/kernels/gemv/lora_delta.cu
     src/kernels/gemm/gemm.cu
     src/kernels/gemm/gemm_bf16_tc.cu
     src/kernels/attention/attention.cu
@@ -136,6 +138,9 @@ if(TORCH_CUDA)
   add_executable(torch_bench_kernels bench/kernels.cu)
   target_include_directories(torch_bench_kernels PRIVATE ${PROJECT_BINARY_DIR}/generated)
   target_link_libraries(torch_bench_kernels PRIVATE torch_engine)
+  # candidate-v4: LoRA delta kernel microbenchmark (v3-serial A/B vs v4 fused/parallel, real shapes).
+  add_executable(torch_bench_lora_delta bench/lora_delta_bench.cu)
+  target_link_libraries(torch_bench_lora_delta PRIVATE torch_engine)
   add_executable(torch_bench_sparse bench/sparse_attention.cu)
   target_link_libraries(torch_bench_sparse PRIVATE torch_engine)
   add_executable(torch_bench_deltanet bench/deltanet_chunk.cu)

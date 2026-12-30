@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .chat import Chat
+from .effort_policy import EffortPolicyConfig
 from .engine import Engine, EngineError
 from .http import Server
 
@@ -50,10 +51,22 @@ def main(argv=None):
                         "expert resident")
     p.add_argument("--contexts", help="each slot's context instead, comma-separated (for example "
                                       "262144,65536,65536,65536: one long slot, three shorter ones); sets --slots")
+    p.add_argument("--roles", help="comma-separated role names, one per slot in --contexts order (for example "
+                                   "primary,coder): routes requests by model and pins each role to its slot")
     p.add_argument("--kv-tokens", type=int, default=0,
                    help="paged KV: the slots' K/V rows come from one pool of this many positions (a multiple of 256), "
                         "taken as requests grow, so slots may be larger than the pool shares; an idle slot's pages go "
                         "to others when needed (0: each slot's own)")
+    p.add_argument("--lora", type=Path,
+                   help="an optional LoRA adapter GGUF of the qwen4exp attention low-rank deltas (the Harness Hub "
+                        "Qwen4-35B-A3B OpenCode adapter); unset: no adapter, and the engine runs exactly as before")
+    p.add_argument("--effort-policy", action="store_true",
+                   help="opt in to the deterministic reasoning-effort policy (off by default: a request's "
+                        "reasoning_effort is then used unchanged). Resolves the effort from the request's "
+                        "torch.reasoning_category and the role; never reduces below the request's effort or the floor")
+    p.add_argument("--effort-policy-floor", default="low", choices=("low", "medium", "high", "xhigh"),
+                   help="the reasoning-effort floor for --effort-policy (default low); the resolved effort is never "
+                        "below it")
     p.add_argument("--prefill", type=int, default=4096, help="the widest prefill chunk (1 to 4,096)")
     p.add_argument("--lend-kv", action=argparse.BooleanOptionalAction,
                    help="the KV cache's unused tail holds experts until needed (default: on for a shipped model whose "
@@ -100,6 +113,14 @@ def main(argv=None):
         a.slots, a.context = len(contexts), max(contexts)
     if not 1 <= a.slots <= 8:
         p.error("--slots takes 1 to 8.")
+    roles = None
+    if a.roles is not None:
+        roles = [x.strip() for x in a.roles.split(",")]
+        if (not all(roles) or len(set(roles)) != len(roles)
+                or any(any(ch.isspace() for ch in r) or "," in r for r in roles)):
+            p.error("--roles takes unique non-empty names separated by commas, without other whitespace.")
+        if len(roles) != a.slots:
+            p.error(f"--roles names {len(roles)} roles, but --contexts/--slots gives {a.slots} slots.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
     calibration = calibration_for(a.model)
@@ -133,13 +154,17 @@ def main(argv=None):
             engine = Engine(a.library, a.model, a.draft, a.draft_vocab, a.draft_head_rows, a.placement, a.context,
                             a.prefill, a.lend_kv, a.swaps, a.fast_prefill, int(a.prefix_memory_gib * 2**30),
                             a.prefix_disk, disk_bytes, a.vision, a.vision_max_tokens, a.slots, contexts,
-                            a.kv_tokens)
+                            a.kv_tokens, a.lora)
         except (EngineError, OSError) as e:
             sys.exit(f"torch_server: {e}")
-        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots)
-        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s, speculative %s, placement %s, draft "
+        policy = EffortPolicyConfig(enabled=True, floor=a.effort_policy_floor) if a.effort_policy else None
+        server = Server((a.host, a.port), chat, engine, name, a.api_key, a.queue, a.max_tokens_default, slots=a.slots,
+                        roles=roles, effort_policy=policy)
+        role_note = (f", roles {', '.join(f'{role}={context}' for role, context in zip(roles, engine.contexts))}"
+                     if roles else "")
+        logging.info("serving %s on http://%s:%d/v1 (%d slots of context %s%s%s, speculative %s, placement %s, draft "
                      "vocabulary %s, images %s)", name, a.host, server.server_address[1], a.slots,
-                     a.contexts or a.context, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",
+                     a.contexts or a.context, role_note, f", K/V paged from {a.kv_tokens} positions" if a.kv_tokens else "",
                      "on" if engine.has_draft else "off", a.placement or "none",
                      f"{a.draft_vocab} ({a.draft_head_rows} rows)" if a.draft_vocab else "all",
                      f"up to {engine.vision_tokens} tokens" if engine.vision_tokens else "off")

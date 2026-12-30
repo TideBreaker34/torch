@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import engine as E
 from .chat import END_IDS, NAME, ChatError, Output
+from . import effort_policy
 
 log = logging.getLogger("torch_server")
 
@@ -44,6 +45,24 @@ class RequestError(Exception):
 
     def body(self):
         return {"error": {"message": self.message, "type": self.kind, "param": self.param, "code": self.code}}
+
+
+def _apply_effort_policy(effort, body, role, policy):
+    """The opt-in reasoning-effort policy applied to one request's effort (used by _prepare).
+
+    `policy` is a Server's effort_policy.EffortPolicyConfig or None. With None (the default) the request's effort is
+    returned unchanged, so the server behaves exactly as before. With a policy, the effort is resolved from the
+    request's optional torch.reasoning_category (the caller's task classification) and the role marker; the result is
+    never below the effort the request asked for or the policy floor, and "none" (thinking off) is kept only when the
+    request asked for it. Pure and deterministic; no prompt text is read or kept.
+    """
+    if policy is None:
+        return effort
+    torch_ext = body.get("torch")
+    category = torch_ext.get("reasoning_category") if isinstance(torch_ext, dict) else None
+    if category is not None and not isinstance(category, str):
+        raise RequestError(400, "torch.reasoning_category must be a string.", "torch.reasoning_category")
+    return effort_policy.resolve(effort, policy, category=category, marker=role).resolved
 
 
 def _number(body, key, low, high, default, integer=False, low_open=False):
@@ -184,13 +203,31 @@ class Job:
 
 
 class Worker(threading.Thread):
-    """A thread that calls the engine: one request at a time from the server's queue."""
+    """A thread that calls the engine: one request at a time from its queue, pinned to one slot in role mode."""
 
-    def __init__(self, engine, jobs, index):
-        super().__init__(name=f"engine-{index}", daemon=True)
-        self.engine, self.jobs = engine, jobs
+    def __init__(self, engine, jobs, index, pin_slot=None, role=None):
+        super().__init__(name=f"engine-{role}" if role else f"engine-{index}", daemon=True)
+        self.engine, self.jobs, self.pin_slot, self.role = engine, jobs, pin_slot, role
+        self.busy = False  # local: read by GET /slots
+        self.ready = threading.Event()
+        self.pin_error = None
+
+    def start(self):
+        super().start()
+        self.ready.wait()
+        if self.pin_error is not None:
+            raise self.pin_error
 
     def run(self):
+        if self.pin_slot is not None:
+            try:
+                self.engine.pin_slot(self.pin_slot)
+            except BaseException as e:  # noqa: BLE001 - never run unpinned
+                self.pin_error = e
+                log.exception("could not pin %s to slot %d", self.name, self.pin_slot)
+                self.ready.set()
+                return
+        self.ready.set()
         while True:
             job = self.jobs.get()
             if job is None:
@@ -216,6 +253,7 @@ class Worker(threading.Thread):
                     job.events.put(("prefill", fed, total))
                 return False
 
+            self.busy = True
             try:
                 status, stats, raised = self.engine.generate(job.ids, job.stable, job.params, on_tokens, on_progress)
                 message = self.engine.error() if status not in (E.OK, E.CANCELLED) else None
@@ -225,6 +263,8 @@ class Worker(threading.Thread):
             except Exception as e:  # noqa: BLE001 - the worker must survive any one request
                 log.exception("generate failed")
                 status, stats, message = E.ERROR, None, str(e)
+            finally:
+                self.busy = False
             if job.gone_at is not None:  # how fast a closed connection stopped the engine
                 log.info("client gone: the engine stopped %d tokens and %.0f ms after it was seen",
                          job.generated - job.gone_at[1], 1000 * (time.monotonic() - job.gone_at[0]))
@@ -235,7 +275,14 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, chat, engine, model_name, api_key=None, queue_depth=4, max_tokens_default=None,
-                 max_body=16 << 20, slots=1):
+                 max_body=32 << 20, slots=1, roles=None, effort_policy=None):
+        roles = list(roles) if roles is not None else None
+        if roles is not None:
+            if len(roles) != engine.slots:
+                raise ValueError(f"--roles names {len(roles)} roles, but the engine has {engine.slots} slots.")
+            if (any(not isinstance(r, str) or not r or any(ch.isspace() for ch in r) or "," in r
+                        for r in roles) or len(set(roles)) != len(roles)):
+                raise ValueError("--roles names must be unique non-empty names without whitespace or commas.")
         super().__init__(address, Handler)
         self.chat, self.engine, self.model_name, self.api_key = chat, engine, model_name, api_key
         self.max_tokens_default, self.max_body = max_tokens_default, max_body
@@ -243,21 +290,71 @@ class Server(ThreadingHTTPServer):
         host = address[0]
         self.loopback = host in ("localhost",) or ipaddress.ip_address(host).is_loopback
         self.hosts = {"localhost", "127.0.0.1", "[::1]", host if ":" not in host else f"[{host}]"}
-        self.jobs = queue.Queue(maxsize=queue_depth)
-        self.workers = [Worker(engine, self.jobs, i) for i in range(slots)]
-        for w in self.workers:
-            w.start()
-
-    def submit(self, job):
+        # local: extra Host names allowed (API key still required)
+        self.hosts |= {h.strip().lower() for h in __import__("os").environ.get("TORCH_EXTRA_HOSTS", "").split(",") if h.strip()}
+        self.roles = roles
+        # Opt-in deterministic reasoning-effort policy (effort_policy.EffortPolicyConfig), or None: the request's
+        # effort is then used unchanged, exactly as before. Set only by an explicit --effort-policy start.
+        self.effort_policy = effort_policy
+        self.queues = {}
+        self.worker_by_role = {}
+        if self.roles is not None:
+            self.jobs = None
+            self.workers = []
+            for i, role in enumerate(self.roles):
+                q = queue.Queue(maxsize=queue_depth)
+                w = Worker(engine, q, i, pin_slot=i, role=role)
+                self.queues[role], self.worker_by_role[role] = q, w
+                self.workers.append(w)
+        else:
+            self.jobs = queue.Queue(maxsize=queue_depth)
+            self.workers = [Worker(engine, self.jobs, i) for i in range(slots)]
         try:
-            self.jobs.put_nowait(job)
+            for w in self.workers:
+                w.start()
+        except BaseException:
+            for q in (self.queues.values() if self.roles is not None else [self.jobs]):
+                for _ in self.workers:
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        break
+            super().server_close()
+            raise
+
+    def context_for(self, role):
+        if role is None:
+            return self.engine.context
+        return self.engine.contexts[self.roles.index(role)]
+
+    def resolve_role(self, body):
+        if self.roles is None:
+            return None
+        model = body.get("model")
+        if not isinstance(model, str) or model not in self.worker_by_role:
+            raise RequestError(400, f"model must be one of: {', '.join(self.roles)}.", "model")
+        return model
+
+    def queued(self):
+        if self.roles is not None:
+            return sum(q.qsize() for q in self.queues.values())
+        return self.jobs.qsize()
+
+    def submit(self, job, role=None):
+        q = self.queues[role] if role is not None else self.jobs
+        try:
+            q.put_nowait(job)
         except queue.Full:
             raise RequestError(429, "The server is busy with other requests; try again shortly.", code="busy",
                                kind="rate_limit_error") from None
 
     def server_close(self):
-        for _ in self.workers:
-            self.jobs.put(None)
+        if self.roles is not None:
+            for q in self.queues.values():
+                q.put(None)
+        else:
+            for _ in self.workers:
+                self.jobs.put(None)
         super().server_close()
 
 
@@ -307,11 +404,24 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._check(False)
             if self.path in ("/health", "/v1/health"):
-                return self._json(200, {"status": "ok", "queued": self.server.jobs.qsize()})
+                return self._json(200, {"status": "ok", "queued": self.server.queued()})
             if self.path == "/v1/models":
-                return self._json(200, {"object": "list", "data": [
-                    {"id": self.server.model_name, "object": "model", "created": self.server.created,
-                     "owned_by": "torch", "context_length": self.server.engine.context}]})
+                if self.server.roles is None:
+                    data = [{"id": self.server.model_name, "object": "model", "created": self.server.created,
+                             "owned_by": "torch", "context_length": self.server.engine.context}]
+                else:
+                    data = [{"id": role, "object": "model", "created": self.server.created, "owned_by": "torch",
+                             "context_length": self.server.context_for(role)} for role in self.server.roles]
+                return self._json(200, {"object": "list", "data": data})
+            if self.path == "/slots":  # local: llama-server-style busy view
+                if self.server.roles is None:
+                    slots = [{"id": w_i, "is_processing": w.busy, "n_ctx": self.server.engine.context}
+                             for w_i, w in enumerate(self.server.workers)]
+                else:
+                    slots = [{"id": w_i, "role": role, "is_processing": w.busy,
+                              "n_ctx": self.server.context_for(role)}
+                             for w_i, (role, w) in enumerate(zip(self.server.roles, self.server.workers))]
+                return self._json(200, slots)
             raise RequestError(404, f"There is no GET {self.path}; the server has /v1/models and /health.")
         except RequestError as e:
             self._error(e)
@@ -335,8 +445,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict):
                 raise RequestError(400, "The request body must be a JSON object.")
-            job, stream, usage = self._prepare(body)
-            self.server.submit(job)
+            role = self.server.resolve_role(body)
+            job, stream, usage = self._prepare(body, role)
+            self.server.submit(job, role)
         except RequestError as e:
             self.close_connection = True
             return self._error(e)
@@ -347,8 +458,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- the request
 
-    def _prepare(self, body):
+    def _prepare(self, body, role=None):
         s = self.server
+        context = s.context_for(role)
+        context_label = f"{role}'s" if role is not None else "the server's"
         for key, message in UNSUPPORTED.items():
             if body.get(key) not in (None, [], "none"):
                 raise RequestError(400, message, key)
@@ -403,6 +516,11 @@ class Handler(BaseHTTPRequestHandler):
             effort, param = "none" if reasoning.get("enabled") is False else reasoning.get("effort"), "reasoning.effort"
         if effort is not None and effort != "none" and effort not in EFFORT:
             raise RequestError(400, f"{param} must be none, minimal, low, medium, high or xhigh.", param)
+        # Opt-in deterministic reasoning-effort policy (off unless the server was started with --effort-policy).
+        # Resolves the request's effort from the task category (an optional torch.reasoning_category field, the
+        # caller's classification) and the role marker; never reduces below the effort the request asked for or
+        # the policy floor, and never turns thinking off on its own. With no policy (the default) this is a no-op.
+        effort = _apply_effort_policy(effort, body, role, s.effort_policy)
         if effort == "none":
             thinking, effort = False, None
         kwargs = body.get("chat_template_kwargs") or {}
@@ -417,16 +535,16 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(400, str(e), "messages") from None
 
         # limits before any GPU work
-        room = s.engine.context - len(ids)
+        room = context - len(ids)
         if room < 1:
-            raise RequestError(400, f"The prompt is {len(ids):,} tokens; the server's context holds {s.engine.context:,}.",
+            raise RequestError(400, f"The prompt is {len(ids):,} tokens; {context_label} context holds {context:,}.",
                                "messages", "context_length_exceeded")
         asked = body.get("max_completion_tokens", body.get("max_tokens"))
         if asked is not None:
             asked = _number({"max_tokens": asked}, "max_tokens", 1, 1 << 30, None, integer=True)
             if asked > room:
-                raise RequestError(400, f"The prompt ({len(ids):,} tokens) and max_tokens ({asked:,}) are more than the "
-                                        f"server's context of {s.engine.context:,} tokens.", "max_tokens",
+                raise RequestError(400, f"The prompt ({len(ids):,} tokens) and max_tokens ({asked:,}) are more than "
+                                        f"{context_label} context of {context:,} tokens.", "max_tokens",
                                    "context_length_exceeded")
         max_tokens = asked if asked is not None else min(room, s.max_tokens_default or room)
 
@@ -477,6 +595,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(self.connection, ids, stable, params, output)
         job.ext, job.thinking, job.created = ext, thinking, int(time.time())
         job.id = "chatcmpl-" + uuid.uuid4().hex
+        job.role, job.model = role, (role if role is not None else s.model_name)
         return job, stream, usage
 
     def _answer_parts(self, job, stats, finish):
@@ -543,7 +662,7 @@ class Handler(BaseHTTPRequestHandler):
             if job.output.calls:
                 msg["content"], msg["tool_calls"] = msg["content"] or None, job.output.calls
             self._json(200, {"id": job.id, "object": "chat.completion", "created": job.created,
-                             "model": self.server.model_name,
+                             "model": job.model,
                              "choices": [{"index": 0, "message": msg, "finish_reason": self._finish_reason(job, stats),
                                           "logprobs": None}],
                              "usage": usage, "torch": torch})
@@ -551,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
     def _stream(self, job, include_usage):
         def chunk(delta, finish=None, usage=None, torch=None):
             body = {"id": job.id, "object": "chat.completion.chunk", "created": job.created,
-                    "model": self.server.model_name,
+                    "model": job.model,
                     "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish,
                                                           "logprobs": None}]}
             if usage is not None:

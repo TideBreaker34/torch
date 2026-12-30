@@ -6,7 +6,8 @@
  * max_tokens and after a stop id (greedy or sampled alike). Windows of TORCH_STUB_WINDOW tokens
  * when speculative (default 4), else 1; TORCH_STUB_DELAY_MS milliseconds after each prefill chunk and window (default
  * 0). With a vision file (any path), a request may hold images, checked as the engine checks them; each image's
- * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. The
+ * tokens then count as ids drawn from a hash of its pixels when prompts are matched, as the engine's do. A thread
+ * pinned with torch_engine_pin_slot() uses only that slot and its context (as the real engine does). The
  * torch_stub_* functions let a test see the last request. */
 #include <stdatomic.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ struct torch_engine {
     struct saved_prefix prefixes[MAX_PREFIXES];
     unsigned age;
     int32_t context, prefill, window, delay_ms;
+    int32_t contexts[8]; /* each slot's context */
     int32_t* sequence; /* the session: what was fed, and how much of it the next request may keep */
     int32_t n_sequence, stable, slots;
     atomic_int cancels, busy; /* torch_engine_cancel() calls; requests running */
@@ -49,8 +51,11 @@ static void unlock_state(void) {
     atomic_flag_clear(&state_lock);
 }
 
+static _Thread_local torch_engine* pinned_engine;
+static _Thread_local int32_t pinned_slot;
+
 static struct {
-    int32_t ids[MAX_IDS], n, stable, generated, stop_ids[64];
+    int32_t ids[MAX_IDS], n, stable, generated, stop_ids[64], slot;
     int32_t checkpoints[MAX_IDS];
     uint8_t kinds[MAX_IDS];
     torch_engine_params params; /* its stop_ids point at the copy above: the caller's array is gone after the call */
@@ -113,9 +118,14 @@ torch_engine_status torch_engine_open(const torch_engine_options* o, torch_engin
     }
     e->context = o->context, e->prefill = o->prefill_columns;
     e->slots = abi1 || abi2 || abi3 || abi4 || o->slots < 1 ? 1 : o->slots > 8 ? 8 : (int32_t)o->slots;
-    if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && o->slot_contexts) /* the largest slot's */
-        for (int32_t i = 0; i < e->slots; ++i)
+    for (int32_t i = 0; i < e->slots; ++i)
+        e->contexts[i] = o->context;
+    if (!abi1 && !abi2 && !abi3 && !abi4 && !abi5 && o->slot_contexts) { /* the largest slot's */
+        for (int32_t i = 0; i < e->slots; ++i) {
+            e->contexts[i] = o->slot_contexts[i];
             e->context = o->slot_contexts[i] > e->context ? o->slot_contexts[i] : e->context;
+        }
+    }
     if (!abi1 && !abi2 && !abi3 && o->vision)
         e->vision_tokens = o->vision_max_tokens > 0 ? o->vision_max_tokens : 1024;
     last_fast_prefill = abi1 ? 0 : o->fast_prefill != 0;
@@ -174,20 +184,33 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
                                           torch_engine_on_progress on_progress, void* user, torch_engine_stats* stats) {
     if (!e)
         return TORCH_ENGINE_INVALID;
+    const int32_t pin = pinned_engine == e ? pinned_slot : -1;
+    if (pin >= 0 && (pin >= e->slots || pin < -1)) {
+        snprintf(e->error, sizeof e->error, "stub: invalid pinned slot");
+        return TORCH_ENGINE_INVALID;
+    }
     if (atomic_fetch_add(&e->busy, 1) >= e->slots) {
         atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_BUSY;
     }
     torch_engine_status status = TORCH_ENGINE_OK;
+    const int32_t slot_context = pin >= 0 ? e->contexts[pin] : e->context;
+    int32_t max_tokens = p ? p->max_tokens : 0;
     if (!ids || n_ids < 1 || n_ids > MAX_IDS || stable < 0 || stable > n_ids || !p ||
         (p->struct_size != sizeof(torch_engine_params) && p->struct_size != offsetof(torch_engine_params, images) &&
          p->struct_size != offsetof(torch_engine_params, checkpoints)) ||
         p->max_tokens < 1 || (stats && !valid_stats(stats->struct_size)) || (p->n_stop_ids > 0 && !p->stop_ids) ||
-        (p->speculative && !e->has_draft) || n_ids + p->max_tokens > e->context) {
-        snprintf(e->error, sizeof e->error, "stub: invalid request");
+        (p->speculative && !e->has_draft) || n_ids >= slot_context ||
+        (pin < 0 && n_ids + p->max_tokens > e->context)) {
+        if (pin >= 0)
+            snprintf(e->error, sizeof e->error, "stub: prompt leaves no room in pinned slot %d", pin);
+        else
+            snprintf(e->error, sizeof e->error, "stub: invalid request");
         atomic_fetch_sub(&e->busy, 1);
         return TORCH_ENGINE_INVALID;
     }
+    if (pin >= 0 && n_ids + max_tokens > slot_context)
+        max_tokens = slot_context - n_ids; /* a smaller slot's room, as the engine trims it */
     const int marks = p->struct_size >= offsetof(torch_engine_params, images) ? p->n_checkpoints : 0;
     const int n_images = p->struct_size == sizeof(*p) ? p->n_images : 0;
     /* the ids as prompts are matched: each image's tokens hold ids drawn from a hash of its pixels */
@@ -239,6 +262,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
         stable = n_ids;
     memcpy(last_request.ids, sent, sizeof(int32_t) * (size_t)n_ids);
     last_request.n = n_ids, last_request.stable = stable, last_request.generated = 0;
+    last_request.slot = pin >= 0 ? pin : 0;
     memset(&last_request.params, 0, sizeof last_request.params);
     memcpy(&last_request.params, p, p->struct_size);
     last_request.params.images = NULL;
@@ -291,9 +315,9 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     int32_t at = 0;
     const int32_t window = p->speculative ? e->window : 1;
     int32_t windows = 0;
-    while (status == TORCH_ENGINE_OK && generated < p->max_tokens && count > 0) {
+    while (status == TORCH_ENGINE_OK && generated < max_tokens && count > 0) {
         int32_t out[64], n = 0, stop = 0;
-        while (n < window && generated + n < p->max_tokens && !stop) {
+        while (n < window && generated + n < max_tokens && !stop) {
             out[n] = answer[(at++) % count];
             for (int32_t i = 0; i < p->n_stop_ids; ++i)
                 stop |= out[n] == p->stop_ids[i];
@@ -310,7 +334,7 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
             break;
         }
         pause_ms(e->delay_ms);
-        if (generated < p->max_tokens &&
+        if (generated < max_tokens &&
             (atomic_load(&e->cancels) != cancels || (on_progress && on_progress(user, n_ids + generated, n_ids)))) {
             cancelled = 1;
             status = TORCH_ENGINE_CANCELLED, finish = TORCH_ENGINE_FINISH_CANCELLED;
@@ -351,6 +375,25 @@ torch_engine_status torch_engine_generate(torch_engine* e, const int32_t* ids, i
     atomic_fetch_sub(&running, 1);
     atomic_fetch_sub(&e->busy, 1);
     return status;
+}
+
+torch_engine_status torch_engine_pin_slot(torch_engine* e, int32_t slot) {
+    if (!e)
+        return TORCH_ENGINE_INVALID;
+    if (slot == -1) {
+        if (pinned_engine == e) {
+            pinned_engine = NULL;
+            pinned_slot = -1;
+        }
+        return TORCH_ENGINE_OK;
+    }
+    if (slot < 0 || slot >= e->slots) {
+        snprintf(e->error, sizeof e->error, "stub: pin slot out of range");
+        return TORCH_ENGINE_INVALID;
+    }
+    pinned_engine = e;
+    pinned_slot = slot;
+    return TORCH_ENGINE_OK;
 }
 
 void torch_engine_cancel(torch_engine* e) {
@@ -405,6 +448,9 @@ TORCH_ENGINE_API int32_t torch_stub_last_ids(int32_t* out, int32_t cap) {
 }
 TORCH_ENGINE_API int32_t torch_stub_last_stable(void) {
     return last_request.stable;
+}
+TORCH_ENGINE_API int32_t torch_stub_last_slot(void) {
+    return last_request.slot;
 }
 TORCH_ENGINE_API void torch_stub_last_params(torch_engine_params* p) {
     *p = last_request.params;
